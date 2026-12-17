@@ -29,6 +29,7 @@ $script:Version = "8.2.3"
 $script:MissingAsset = $false
 $script:MissingPythonRequirement = $false
 $script:NpmFailure = $false
+$script:DashboardNpmFailure = $false
 $script:PythonMissing = $false
 $script:Calls = @()
 $script:MetadataCalls = 0
@@ -65,7 +66,9 @@ function Invoke-WebRequest {
 function Invoke-External {
     param($Command, [Parameter(ValueFromRemainingArguments=$true)][string[]]$Arguments)
     $script:Calls += "$Command $($Arguments -join ' ')"
-    if ($Command -eq "npm" -and $script:NpmFailure) { throw "EBADENGINE" }
+    if ($Command -eq "npm" -and ($script:NpmFailure -or ($Arguments[0] -eq "ci" -and $script:DashboardNpmFailure))) {
+        throw "EBADENGINE"
+    }
     if ($Command -eq "uv" -and $Arguments[0] -eq "python") { $script:PythonMissing = $false }
 }
 function uv {
@@ -99,6 +102,43 @@ Assert ($state.tools.RTK.latest -eq "8.2.3") "RTK did not reuse the planned rele
 Assert ($script:MetadataCalls -eq 4) "RTK queried a new release after planning"
 $Check = $false
 
+$rtkTestHome = Join-Path ([IO.Path]::GetTempPath()) "ai-tools-rtk-test-$([guid]::NewGuid())"
+try {
+    & {
+        $CopilotHome = $rtkTestHome
+        $RtkExe = "mock-rtk"
+        $path = Join-Path $CopilotHome "hooks\rtk-rewrite.json"
+        $legacy = '{"version":1,"hooks":{"PreToolUse":[{"type":"command","command":"rtk hook copilot","cwd":".","timeout":5}]}}'
+        function Invoke-External($Command, $Operation, $Scope, $Client) {
+            Assert ("$Command $Operation $Scope $Client" -ceq "mock-rtk init -g --copilot") "Unexpected RTK initialization"
+            Assert (-not (Test-Path -LiteralPath $path)) "RTK init would overwrite an existing hook"
+            New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force | Out-Null
+            [IO.File]::WriteAllText($path, $legacy)
+        }
+
+        Initialize-RtkCopilotHook
+        $native = Get-Content -LiteralPath $path -Raw
+        $config = $native | ConvertFrom-Json
+        $hook = $config.hooks.preToolUse[0]
+        Assert (($config.hooks.PSObject.Properties.Name -ceq "preToolUse") -and
+            $hook.timeoutSec -eq 5 -and $hook.powershell.Contains('hook_event_name = "PreToolUse"') -and
+            $hook.powershell.Contains("modifiedArgs =") -and $hook.powershell.Contains("rtk hook copilot")) "Fresh install did not produce the native Copilot hook adapter"
+
+        Initialize-RtkCopilotHook
+        Assert ((Get-Content -LiteralPath $path -Raw) -ceq $native) "Rerun changed the migrated hook"
+        [IO.File]::WriteAllText($path, $legacy)
+        Initialize-RtkCopilotHook
+        Assert ((Get-Content -LiteralPath $path -Raw) -ceq $native) "An existing standard legacy hook was not migrated"
+
+        $custom = $legacy.Replace("rtk hook copilot", "custom-command")
+        [IO.File]::WriteAllText($path, $custom)
+        Initialize-RtkCopilotHook
+        Assert ((Get-Content -LiteralPath $path -Raw) -ceq $custom) "A customized hook was overwritten"
+    }
+} finally {
+    if (Test-Path -LiteralPath $rtkTestHome) { Remove-Item -LiteralPath $rtkTestHome -Recurse -Force }
+}
+
 Test-InstallPrerequisites @("TokenOptimizer","Serena")
 Assert ([bool]($script:Calls -like "npm install *--dry-run*--ignore-scripts*--engine-strict*--force=false *@8.2.3")) "npm preflight is not strict, script-free, and pinned"
 Assert ([bool]($script:Calls -like "npm ci *--dry-run*--ignore-scripts*--engine-strict*")) "Dashboard dependencies were not checked"
@@ -109,6 +149,16 @@ Assert ($SerenaPython -eq "C:\python-compatible\python.exe") "Compatible Python 
 $script:NpmFailure = $true
 Expect-Failure { Test-InstallPrerequisites @("TokenOptimizer") } "prerequisite check failed"
 $script:NpmFailure = $false
+$script:DashboardNpmFailure = $true
+Expect-Failure { Test-InstallPrerequisites @("TokenOptimizer") } "ai-tools -SkipDashboardBuild"
+Expect-Failure { Test-InstallPrerequisites @("TokenOptimizer") } "EBADENGINE"
+$SkipDashboardBuild = $true
+$script:Calls = @()
+Test-InstallPrerequisites @("TokenOptimizer")
+Assert ([bool]($script:Calls -like "npm install *--engine-strict*")) "Skipping the dashboard disabled the global package check"
+Assert (-not ($script:Calls -like "npm ci *")) "Dashboard dependencies were checked despite the skip option"
+$SkipDashboardBuild = $false
+$script:DashboardNpmFailure = $false
 $script:PythonMissing = $true
 Expect-Failure { Test-InstallPrerequisites @("Serena") } "No Python matching"
 $SkipPrerequisiteInstall = $false

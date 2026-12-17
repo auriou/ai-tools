@@ -968,7 +968,7 @@ test_install_prerequisites() {
             fi
             rm -rf -- "$temp"
             if [ "$rc" -ne 0 ]; then
-                write_fail "Token Optimizer dashboard prerequisite check failed."
+                write_fail "Token Optimizer dashboard prerequisite check failed. The dashboard can have stricter Node/npm requirements than the published package. To update without rebuilding it, retry with ai-tools --skip-dashboard-build."
                 return 1
             fi
         fi
@@ -1004,6 +1004,34 @@ get_rtk_installed_version() {
     fi
     [ -n "$exe" ] || return 0
     normalize_version "$("$exe" --version 2>&1)"
+}
+
+initialize_rtk_copilot_hook() {
+    local path="$COPILOT_CONFIG_HOME/hooks/rtk-rewrite.json" config command
+    if [ ! -e "$path" ]; then
+        "$RTK_EXE" init -g --copilot >/dev/null || return 1
+    fi
+
+    config=$("$JQ" -cs '
+        if length != 1 or (.[0].hooks | type) != "object" then error("Expected one hook configuration with a hooks object")
+        else .[0] end
+    ' "$path") || return 1
+    if ! "$JQ" -e '.hooks | has("PreToolUse")' <<< "$config" >/dev/null; then
+        return 0
+    fi
+    if ! "$JQ" -e '. == {version: 1, hooks: {PreToolUse: [
+        {type: "command", command: "rtk hook copilot", cwd: ".", timeout: 5}
+    ]}}' <<< "$config" >/dev/null; then
+        write_warn "Custom RTK Copilot hook left unchanged; review its migration in VS Code: $path"
+        return 0
+    fi
+
+    # RTK 1.4 expects toolArgs as a JSON string; the native hook can send an object.
+    command="set -o pipefail; input=\$(jq -c '{hook_event_name: \"PreToolUse\", tool_name: .toolName, tool_input: .toolArgs}') || exit \$?; output=\$(printf '%s\\n' \"\$input\" | rtk hook copilot) || exit \$?; [ -n \"\$output\" ] || exit 0; jq -c 'if .hookSpecificOutput.updatedInput? != null then {modifiedArgs: .hookSpecificOutput.updatedInput} + (if .hookSpecificOutput.permissionDecisionReason? then {permissionDecisionReason: .hookSpecificOutput.permissionDecisionReason} else {} end) else empty end' <<< \"\$output\""
+    config=$("$JQ" -n --arg command "$command" '{version: 1, hooks: {preToolUse: [
+        {type: "command", bash: $command, cwd: ".", timeoutSec: 5}
+    ]}}') || return 1
+    printf '%s\n' "$config" > "$path"
 }
 
 install_or_update_rtk() {
@@ -1094,12 +1122,10 @@ install_or_update_rtk() {
         fi
     fi
 
-    if [ -n "$(get_copilot_mcp_targets)" ]; then
+    if [ -n "$(get_copilot_mcp_targets)" ] || [ -f "$COPILOT_CONFIG_HOME/hooks/rtk-rewrite.json" ]; then
         write_info "Copilot detected -> checking/initializing global RTK integration..."
-        if "$RTK_EXE" init -g --copilot >/dev/null 2>&1; then
-            write_info "RTK init -g --copilot completed."
-        else
-            write_warn "Could not apply rtk init -g --copilot."
+        if ! initialize_rtk_copilot_hook; then
+            write_warn "Could not configure the RTK Copilot hook."
         fi
     fi
 

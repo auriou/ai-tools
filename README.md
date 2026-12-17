@@ -119,6 +119,8 @@ The preflight begins by displaying the prerequisites for all selected tools, the
 
 An incompatible existing Node/npm installation stops the run with required and detected versions; update it and retry. Force reinstallation does not bypass these checks. Missing prerequisites may still be bootstrapped before the checks finish, but no selected tool is installed until all checks pass. npm and uv may populate their caches.
 
+If the global Token Optimizer check passes but the dashboard check reports `EBADENGINE`, use the Node.js version required by the dashboard dependency shown in the npm error, provided it also satisfies the published package's range. To update your saved selection without rebuilding the dashboard, run `ai-tools -SkipDashboardBuild` on Windows or `ai-tools --skip-dashboard-build` on Linux. The global package check remains enabled.
+
 Installations use the checked target versions, not a second `latest` lookup. Codebase Memory updates use its version-specific official installer instead of the native updater, so a newer release appearing during the run cannot change the target.
 
 These checks do not compile native dependencies or execute installation scripts. Missing compilers, system libraries, and other undeclared runtime requirements can still cause an installation to fail; failed runs never confirm successful installation state. Diagnostic mode retains its version-reporting behavior and does not run installation simulations.
@@ -170,6 +172,8 @@ When Codex is available, missing MCP servers are added through its CLI, Token Op
 On Linux, the manager also detects the CLI bundled with the Codex desktop application or the Codex VS Code / VS Code Insiders extension when `codex` is not on PATH. Bundled CLI directories are used only for the current process, since extension updates may replace them.
 
 Copilot guidance is written to `~/.copilot/instructions/ai-tools.instructions.md`, with a backup when replacing an existing file. Serena is configured not to open its dashboard automatically, and Codebase Memory automatic indexing is enabled. RTK initializes client-specific global integration for detected Claude, Copilot, and Codex installations.
+
+For Copilot, the manager converts RTK's standard `hooks/rtk-rewrite.json` to the native hook format in `COPILOT_HOME` (default: `~/.copilot`). Rerunning the manager with RTK selected does not recreate the legacy hook or overwrite a customized hook. If VS Code flags a customized hook or another legacy copy, review it separately under **Customizations > Migrations**.
 
 Windows uses the user PATH. Linux adds PATH entries to existing `~/.bashrc` and `~/.zshrc` files and to `~/.profile`.
 

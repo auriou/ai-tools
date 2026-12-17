@@ -808,6 +808,8 @@ function Test-InstallPrerequisites([string[]]$Selected) {
                     Invoke-WebRequest -UseBasicParsing -Uri "$base/$name" -OutFile (Join-Path $temp $name)
                 }
                 Invoke-External npm "ci" "--prefix" $temp "--dry-run" "--ignore-scripts" "--engine-strict" "--force=false" | Out-Null
+            } catch {
+                throw "Token Optimizer dashboard prerequisite check failed. The dashboard can have stricter Node/npm requirements than the published package. To update without rebuilding it, retry with ai-tools -SkipDashboardBuild. $($_.Exception.Message)"
             } finally {
                 Remove-Item -LiteralPath $temp -Recurse -Force
             }
@@ -842,6 +844,33 @@ function Get-RtkInstalledVersion {
         try { return Normalize-Version ((& rtk --version 2>&1 | Out-String).Trim()) } catch {}
     }
     return $null
+}
+
+function Initialize-RtkCopilotHook {
+    $path = Join-Path $CopilotHome "hooks\rtk-rewrite.json"
+    if (-not (Test-Path -LiteralPath $path)) {
+        Invoke-External $RtkExe "init" "-g" "--copilot" | Out-Null
+    }
+
+    $config = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    if ($config.hooks -isnot [pscustomobject]) { throw "Expected a hooks object in $path" }
+    $legacy = @($config.hooks.PSObject.Properties | Where-Object Name -CEQ "PreToolUse")
+    if ($legacy.Count -eq 0) { return }
+    $entries = @($legacy[0].Value)
+    $hook = $entries[0]
+    if (@($config.PSObject.Properties).Count -ne 2 -or $config.version -ne 1 -or
+        @($config.hooks.PSObject.Properties).Count -ne 1 -or $entries.Count -ne 1 -or
+        @($hook.PSObject.Properties).Count -ne 4 -or $hook.type -cne "command" -or
+        $hook.command -cne "rtk hook copilot" -or $hook.cwd -cne "." -or $hook.timeout -ne 5) {
+        Write-Warn2 "Custom RTK Copilot hook left unchanged; review its migration in VS Code: $path"
+        return
+    }
+
+    $command = '$OutputEncoding = [Console]::InputEncoding = [Text.UTF8Encoding]::new($false); $event = [Console]::In.ReadToEnd() | ConvertFrom-Json -ErrorAction Stop; $legacy = [ordered]@{ hook_event_name = "PreToolUse"; tool_name = $event.toolName; tool_input = $event.toolArgs }; $output = $legacy | ConvertTo-Json -Depth 100 -Compress -ErrorAction Stop | rtk hook copilot; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; if (-not [string]::IsNullOrWhiteSpace($output)) { $result = $output | ConvertFrom-Json -ErrorAction Stop; $updatedInput = $result.hookSpecificOutput.updatedInput; if ($null -ne $updatedInput) { $nativeOutput = @{ modifiedArgs = $updatedInput }; if ($result.hookSpecificOutput.permissionDecisionReason) { $nativeOutput.permissionDecisionReason = $result.hookSpecificOutput.permissionDecisionReason }; ConvertTo-Json -InputObject $nativeOutput -Depth 100 -Compress -ErrorAction Stop } }'
+    $native = @{ version = 1; hooks = @{ preToolUse = @(@{
+        type = "command"; powershell = $command; cwd = "."; timeoutSec = 5
+    }) } }
+    [IO.File]::WriteAllText($path, ($native | ConvertTo-Json -Depth 5))
 }
 
 function Install-OrUpdate-Rtk($State) {
@@ -922,13 +951,13 @@ function Install-OrUpdate-Rtk($State) {
         }
     }
 
-    if (@(Get-CopilotMcpTargets).Count -gt 0) {
+    $rtkCopilotHook = Join-Path $CopilotHome "hooks\rtk-rewrite.json"
+    if (@(Get-CopilotMcpTargets).Count -gt 0 -or (Test-Path -LiteralPath $rtkCopilotHook)) {
         try {
             Write-Info "Copilot detected -> checking/initializing global RTK integration..."
-            & $RtkExe init -g --copilot | Out-Null
-            if ($LASTEXITCODE -eq 0) { Write-Info "RTK init -g --copilot completed." }
+            Initialize-RtkCopilotHook
         } catch {
-            Write-Warn2 "Could not apply rtk init -g --copilot: $($_.Exception.Message)"
+            Write-Warn2 "Could not configure the RTK Copilot hook: $($_.Exception.Message)"
         }
     }
 
